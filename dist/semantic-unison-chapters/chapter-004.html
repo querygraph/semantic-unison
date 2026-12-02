@@ -5,7 +5,7 @@
   <meta name="generator" content="pandoc" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
   <meta name="author" content="Alexy Khrabrov, with Claude as co-author" />
-  <meta name="dcterms.date" content="2026-11-10" />
+  <meta name="dcterms.date" content="2026-12-02" />
   <meta name="description" content="How a public, LLM-friendly fork of Unison compares and syncs DNG and JPEG files by meaning, proves a shuttle disk safe to wipe, and packs millions of small files into SQLite archives, with every option and every measured number." />
   <title>What Semantic Unison adds</title>
   <style>
@@ -78,10 +78,11 @@ decoding and raw digests through explicitly configured policies.</li>
 workers with explicit ownership, cancellation and shared resource
 budgets.</li>
 </ul>
-<p>Later work added two tools this book covers at length:
+<p>Later work added tools this book covers at length:
 <code>-semdiff</code>, which proves a shuttle disk is kept on long-term
-storage, and packed roots, which store directories of small files as
-SQLite archives.</p>
+storage; packed roots, which store directories of small files as SQLite
+archives; skeleton versions; and the SQLite guard, which synchronizes a
+database only while no application is in the middle of writing it.</p>
 <h2 data-number="3.1" id="three-identities"><span
 class="header-section-number">3.1</span> Three identities</h2>
 <p>The design document starts from a distinction that everything else
