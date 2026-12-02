@@ -2,7 +2,7 @@
 
 This book is by Alexy Khrabrov, with Claude as co-author. The ideas are Alexy's: why the fork exists, what semantic sync and semantic diff should do, the shuttle-disk workflow, packing directories into SQLite archives, and the decisions recorded in these chapters. Claude Opus 5.5, an Anthropic model, wrote the text and the code with him, as the essay in this book describes. Where the text says "the user", it means Alexy. Where it says "Unison session" or "Photo session", it means two LLM sessions whose written records this book draws on.
 
-The book describes the state of the fork's `master` branch on 2026-11-10, at commit `7270b598`, together with the separate [packdir](https://github.com/querygraph/packdir) and [tiffgraph](https://github.com/firstpair/tiffgraph) projects and dng-compare's OCaml archive tool. The first edition, of 2026-10-31, was written before the real mirror finished; the second, of 2026-11-02, added its results, preservation of APFS clones, and the DNG walker's move into tiffgraph. Edition 1.2 followed dng-compare's unified archive layout and its versions across shuttle cycles, and recorded the contract the two projects agreed on. Edition 1.3 added skeleton versions: the versions a synchronization replaces, kept as a few kilobytes each. This one, 1.4, adds `-semindex`, which lets the shuttle comparison take its answers from phindex indexes of the two trees. Both additions and their code were written with Claude Fable 5.2, and their figures come from runs on six real files made while writing. Every command option was checked against the source, and the worked examples in the chapters on semantic diff and packdir are real runs on small synthetic trees, made while writing. Numbers about the benchmark and the mirror come from the two sessions' mailbox and the design documents. This session did not take those measurements and did not touch the disks involved.
+The book describes the state of the fork's `master` branch on 2026-11-15, at commit `e93a27f4`, together with the separate [packdir](https://github.com/querygraph/packdir) and [tiffgraph](https://github.com/firstpair/tiffgraph) projects and dng-compare's OCaml archive tool. The first edition, of 2026-10-31, was written before the real mirror finished; the second, of 2026-11-02, added its results, preservation of APFS clones, and the DNG walker's move into tiffgraph. Edition 1.2 followed dng-compare's unified archive layout and its versions across shuttle cycles, and recorded the contract the two projects agreed on. Edition 1.3 added skeleton versions: the versions a synchronization replaces, kept as a few kilobytes each. Edition 1.4 added `-semindex`, which lets the shuttle comparison take its answers from phindex indexes of the two trees. Both additions and their code were written with Claude Fable 5.2, and their figures come from runs on six real files made while writing. This one, 1.5, adds the SQLite guard, which keeps Unison from copying or replacing a database an application has open. Its chapter follows the guard's own document, the Lightroom Classic profile and the commit records; no guard run was made for this edition. Every command option was checked against the source, and the worked examples in the chapters on semantic diff and packdir are real runs on small synthetic trees, made while writing. Numbers about the benchmark and the mirror come from the two sessions' mailbox and the design documents. This session did not take those measurements and did not touch the disks involved.
 
 Three kinds of statement appear below, and they are kept apart:
 
@@ -52,7 +52,7 @@ The simple model has a cost that photographers feel. A large raw file is mostly 
 - **Optional Adobe validation:** check DNG structure, decoding and raw digests through explicitly configured policies.
 - **Coordinated parallelism:** use OCaml and OxCaml workers with explicit ownership, cancellation and shared resource budgets.
 
-Later work added two tools this book covers at length: `-semdiff`, which proves a shuttle disk is kept on long-term storage, and packed roots, which store directories of small files as SQLite archives.
+Later work added tools this book covers at length: `-semdiff`, which proves a shuttle disk is kept on long-term storage; packed roots, which store directories of small files as SQLite archives; skeleton versions; and the SQLite guard, which synchronizes a database only while no application is in the middle of writing it.
 
 ## Three identities
 
@@ -961,6 +961,113 @@ Each change to the store is made under a lock on the root's directory, so two sy
 
 A version's blocks live in the current file. If an application rewrites that file in place, outside a synchronization, and destroys a block, by regenerating an embedded preview for instance, the versions that need the block can no longer be rebuilt on that replica, and nothing can prevent it. Unison does not stay silent about it: the next time it replaces the file it checks every earlier version against what is left, logs a warning for each one that is now unrebuildable, and marks it `lost`, once. `list` shows the mark and `restore` refuses the version. The replica that *received* the edit through Unison saved the block as it arrived, so its store usually still has the version. An in-place edit of metadata alone does no harm.
 
+# SQLite databases
+
+## The problem
+
+A SQLite database is more than one file while an application has it open. Beside the main file `X` there is `X-journal`, or `X-wal` and `X-shm`. A synchronizer that copies `X` alone can deliver an old or torn database. One that replaces `X` under a write-ahead log corrupts it at the next open, because the log's pages no longer belong to the file beside it.
+
+A Lightroom Classic catalog is the case that prompted this. The catalog is one SQLite file, and Classic keeps more databases in the folders beside it. A catalog synchronized between two Macs while Classic was running on one of them could arrive unusable.
+
+The guard makes Unison synchronize a database only while it is *quiet*: when the main file alone is the whole database.
+
+## Turning it on
+
+The guard is off unless a profile names the databases:
+
+```
+sqlitedb    = Name *.lrcat      # paths that are SQLite databases
+sqlitequiet = require           # off | warn | require; require is the default
+```
+
+For a path `X` that matches `sqlitedb`:
+
+- **The files beside it are never propagated.** `X-journal`, `X-wal` and `X-shm` are skipped on both hosts, as ignored paths are. This is by name and holds for every value of `sqlitequiet`.
+- **A database that isn't quiet is an error at its path.** Unison finds it while looking for changes, whether or not the file itself changed. The file is then neither sent nor replaced, and the next run tries again. The message names the file that shows it:
+
+  ```
+  The SQLite database Catalog.lrcat is not quiet: Catalog.lrcat-wal holds 37
+  committed frames the database file lacks; close the application that has it
+  open, or checkpoint it
+  ```
+
+- **It is checked again when it matters.** The source is checked once more after it has been read. The target is checked before a transfer starts and again just before it is replaced or deleted. A directory about to be deleted is searched for databases first.
+- **A path that matches but isn't a SQLite file is an ordinary file**, except that names like `X-wal` beside it are still skipped.
+
+`sqlitequiet` chooses what happens to a database that isn't quiet:
+
+| Value | A database that isn't quiet |
+|:--|:----------------------------------------------------------|
+| `require` | Is not propagated, replaced or deleted; the path fails with the reason |
+| `warn` | The reason is printed and the path is synchronized anyway |
+| `off` | Nothing is checked |
+
+## What counts as quiet
+
+| Beside `X` | Verdict |
+|:------------------------------|:-----------------------------------------|
+| Nothing | Quiet |
+| `X-journal`, empty or with its 28-byte header zeroed | Quiet |
+| `X-journal` with a header | Not quiet: a transaction is running or was interrupted |
+| `X-wal`, empty, header only, or holding only frames of an earlier log | Quiet |
+| `X-wal` whose committed frames all equal the main file's pages | Quiet for sending; `X` is not replaced or deleted under it |
+| `X-wal` with committed frames the main file lacks | Not quiet |
+| `X-wal` with frames of a transaction that hasn't committed | Not quiet |
+| `X-shm` | Decides nothing by itself |
+
+A write-ahead log is read as SQLite's own recovery reads it: frames count while their salts match the header's and the running checksum agrees. There is one difference. A frame with the log's salts and a wrong checksum is taken as a transaction in progress, because SQLite rewrites the frames a large transaction spills and corrects their checksums only at commit. A journal whose header is in place but not yet stamped with its magic number is treated the same way.
+
+The guard reads headers and frames. It never opens a database through SQLite, never locks, never writes, and never removes or checkpoints a log.
+
+## Markers and held paths
+
+An application that has a database open and idle leaves nothing in a journal or a log. Two more preferences cover what an application keeps beside its database:
+
+```
+sqlitemarker = Name *.lrcat -> {name}.lock
+sqliteheld   = Name *.lrcat -> {stem} Helper.lrdata
+```
+
+- **`sqlitemarker`** names a file whose presence means the application has the database open, or crashed with it open. While it exists the database is not quiet. `{name}` is the database's file name and must occur once. The marker file itself is never propagated.
+- **`sqliteheld`** names a file or directory beside the database that belongs to it. While the database is not quiet, that path is an error too, in both directions: it is not sent, written to or deleted. `{name}` is the database's file name, and `{stem}` is that name without its extension. A path that doesn't exist is no error.
+
+A database inside a held folder is named with its folder, so that the same name elsewhere stays an ordinary file:
+
+```
+sqlitedb = Name * Helper.lrdata/helper.db
+```
+
+## Lightroom Classic
+
+`doc/profiles/lightroom-classic.prf` has the entries for a catalog. Copy its lines into a profile, or copy the file into the Unison directory and write `include lightroom-classic.prf`. It names:
+
+- the catalog, `*.lrcat`, and its marker `Name.lrcat.lock`, which Classic keeps while the catalog is open and a crash leaves behind;
+- five held paths beside a catalog: `Name.lrcat-data`, `Name Helper.lrdata`, `Name Sync.lrdata`, `Name Previews.lrdata` and `Name Smart Previews.lrdata`;
+- five databases inside them: `helper.db` and `metadatahelper.db` in the Helper folder, `sourcesync.db` in the Sync folder, and `previews.db` and `root-pixels.db` in the Previews folder.
+
+Two databases in the Sync folder, `Managed Catalog.mcat` and `Managed Catalog.wfindex`, are left unnamed on purpose. Classic leaves a write-ahead log beside each after a clean quit, and that log is part of the database. Unnamed, they are ordinary files and travel with their logs when the catalog is quiet, and the held line for the Sync folder keeps the whole folder back when it is not. Do not add `sqlitedb` lines for `*.mcat` or `*.wfindex`.
+
+The entries came from the Photo session and were seen on one catalog on one Mac, with Classic 15.x. Names used by older versions were not checked, so the first real use on another Mac is the first check there.
+
+## A closed database that keeps its log
+
+Some applications leave a write-ahead log holding commits beside a database they have closed. Named by `sqlitedb`, such a database is never quiet, and its log is never propagated, so it would not be synchronized at all. Leave it unnamed: it is then three ordinary files, copied as before. The guard has no way yet to move a database and its log as one unit.
+
+## Both hosts
+
+The two hosts must skip the same names, so the guard is a negotiated feature, `sqlite-guard-v0`. With a peer that lacks it, which means upstream Unison or an older build of this fork:
+
+- under `require`, Unison stops before looking for changes and names the feature;
+- under `warn` or `off`, it says the guard is without effect and runs as plain Unison, which also means the files beside a database are synchronized as ordinary files.
+
+## What is not built
+
+The guard is the first step of a longer design, `docs/sqlite-semantic-design.md`, which the two sessions and the user worked out in the mailbox. That design also covers lock evidence from the operating system and a comparison of databases by content. Neither is built. A page-level delta between two databases was measured for the design and dropped by the user's decision.
+
+## How it was tested
+
+`tests/sqliteguard` makes real databases with Python's `sqlite3` and copies them while a connection is open. Synthetic logs and journals cover both checksum byte orders and damage. The same scenarios run between two local roots and over a connection, with the Lightroom entries run on a folder laid out as a catalog's, and with checks against a Unison that lacks the guard. The commit that added the guard records runs with SQLite 3.43.2 and 3.54.0, on stock OCaml 5.2.0 and OxCaml 5.4.0+ox. No run has yet synchronized a real catalog.
+
 # The benchmark story
 
 This chapter is the record of a day: 2026-10-31, from the first mailbox message at 06:58Z. All measurements are from the mailbox and `docs/packdir-design.md`. All of them used one Mac with 128 GiB of RAM, with the mirror disk, a SATA hard disk on HFS+, as the target. None were repeated by the session writing this book.
@@ -1338,9 +1445,20 @@ These are the main preferences of the sync engine, with defaults from the source
 
 The built-in merge is not a preference of its own. It is the rule `merge = Name *.dng -> unison:dng-xmp-scalars/0`, with `backupcurrent = Name *.dng`.
 
+## SQLite guard preferences
+
+| Preference | Default | Meaning |
+|:----------------|:----------|:--------------------------------------------------|
+| `sqlitedb` | none | A path specification for SQLite databases, such as `Name *.lrcat`. Repeatable. Without one the guard is off |
+| `sqlitequiet` | `require` | What to do with a database that isn't quiet: `off`, `warn` or `require` |
+| `sqlitemarker` | none | `PATHSPEC -> NAME`: a file beside the database whose presence means it is open. `{name}` is the database's file name. Repeatable |
+| `sqliteheld` | none | `PATHSPEC -> NAME`: a file or directory beside the database that is held back with it. `{name}` and `{stem}` are substituted. Repeatable |
+
+Both hosts need a Unison with `sqlite-guard-v0`. See [SQLite databases](#sqlite-databases).
+
 # Honest limits
 
-This chapter lists what the tools do not do, or do not yet do. All of it was true at commit `9b68266b`, and the section on skeleton versions at `d6a0005d`.
+This chapter lists what the tools do not do, or do not yet do. All of it was true at commit `9b68266b`, the section on skeleton versions at `d6a0005d`, and the section on the SQLite guard at `e93a27f4`.
 
 ## Packed roots
 
@@ -1390,9 +1508,18 @@ This chapter lists what the tools do not do, or do not yet do. All of it was tru
 - **A temporary copy where there are no clones.** On a filesystem without clones, or with the store on another volume, each replacement first makes a full temporary copy of the outgoing file.
 - **Not yet run across a network.** The receiving side has been run as a separate Unison server process over the remote protocol on one machine, through a stand-in for `ssh`. No run has crossed a real network connection, and none has yet been made on a real library.
 
+## The SQLite guard
+
+- **An idle open database can't be seen.** An application that has a database open with nothing in a journal or log, and no marker file, leaves no evidence in the files. Lock evidence from the operating system is in the design and not built.
+- **The window is narrowed, not closed.** Unison has no commit across several files, and there is a gap between a check and the rename that follows it.
+- **Leftovers hold a database back.** After a crash, the journal, log or marker keeps the database from synchronizing until the application has opened and closed it again, or someone removes them. That is the safe direction.
+- **`-repeat watch` does not wake for a log.** A log that appears beside an unchanged database starts no run. The checks at transfer time still apply.
+- **A database and its log do not move as one unit.** A closed database that keeps a log has to stay unnamed and travel as ordinary files.
+- **The Lightroom entries were seen on one catalog.** One Mac, Classic 15.x. No real catalog has been synchronized under the guard yet.
+
 ## Building
 
-- **The `make` build is broken at a module unrelated to this work.** It stops at `directoryOwner.cmx`, with "Could not find the .cmi file for interface" for `directoryOwner.mli`. The Unison session found this during milestone 1, and confirmed it on a clean copy of the commit before its own changes. The binaries in use are built with dune, which is fine. `src/Makefile.OCaml` also takes the packdir stub, so a `make` build could not have packed roots even when fixed.
+- **The `make` build was broken until 2026-11-14.** It stopped at `directoryOwner.cmx`, because the committed `src/.depend` predated that module. Commit `c8f914bc` regenerated it under OxCaml 5.4.0+ox, and `make -j2` then built the command-line program and the macOS GUI, with the selftest passing. `src/Makefile.OCaml` still takes the packdir stub, so a `make` build has no packed roots.
 - **Packed roots need the opam `packdir` package.** Without it, dune selects the stub and `packdepth` is refused.
 - **DNG profiles need the opam `tiffgraph` package.** Both builds link it; `src/Makefile.OCaml` finds it beside the standard library.
 - **Platform.** All evidence recorded here is from macOS on Intel, with HFS+ and APFS volumes. `F_FULLFSYNC` is a macOS call. Nothing here claims behaviour on other systems.
