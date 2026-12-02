@@ -3,7 +3,7 @@ title: "Semantic Unison: a fork that knows what changed in a photograph"
 date: 2026-10-31
 author: "Alexy Khrabrov, with Claude as co-author"
 slug: "semantic-unison"
-canonical_url: "https://firstpair.press/semantic-unison/"
+canonical_url: "https://querygraph.ai/semantic-unison/"
 tags:
   - photography
   - dng
@@ -146,3 +146,47 @@ The tests earned their keep along the way. Some early detection tests passed onl
 ## Trying it
 
 The source is at [querygraph/semantic-unison](https://github.com/querygraph/semantic-unison), [querygraph/packdir](https://github.com/querygraph/packdir) and [firstpair/tiffgraph](https://github.com/firstpair/tiffgraph). Start with synthetic data, and read the limits before pointing it at anything you cannot replace. Credit for the foundation goes to Unison's authors, whose work this fork stands on. Please do not take questions about this fork to them.
+
+## Update, 2026-12-02: Semantic Unison 1.5
+
+The [book](https://firstpair.org/books/semantic-unison/) has had four more editions since this post, and is now at 1.5. Each added one thing.
+
+### Versions kept as skeletons
+
+Unison's `backup` preference keeps the version of a file it is about to replace as a whole copy. For photographs that is the wrong unit: setting a rating in a 25 MB DNG rewrites a few hundred bytes of XMP, and the backup of that edit is another 25 MB.
+
+A skeleton version keeps only what the edit destroyed. A file is cut along its own structure into blocks, the large runs a metadata edit carries over unchanged, and the skeleton, which is every byte outside them. A kept version is its skeleton, a few kilobytes, and a map of where each block goes. The cuts follow [DNG Compare](https://firstpair.org/books/dng-compare/)'s archive format, and each version is rebuilt and checked by SHA-256 before the replaced file is let go. Whatever cannot be kept this way is kept as a whole file, and said to be.
+
+```
+skeleton     = Name *.dng
+maxskeletons = 3
+skeletondir  = /path/outside/the/replicas/skeletons
+```
+
+Measured on six real files edited by Lightroom Classic and Photo Mechanic, three DNGs of 24 to 29 MB and three JPEGs of 2 to 3 MB: the newest earlier version of each took 19 to 67 KB, and the version before it, stored as a delta, 81 to 316 bytes.
+
+### Answers from an index
+
+`-semdiff` reads both files of every matched pair, which for two large libraries is most of both disks. When each tree has a [phindex](https://firstpair.org/books/phindex/) index, `-semindex` uses it. A pair whose rows share one SHA-256 is identical and no file is read. A pair with the same raw blocks or image data differs only in metadata. A file the path did not find is looked for by content, so a renamed file, or one renamed and edited, is found and not copied again.
+
+This is the way to keep a long-term library as it is while new photographs arrive somewhere else: a file already there under any name counts as kept, and only a file with no copy at all is added. The index is trusted, as phindex trusts it, and "safe to wipe" still needs the pair to be preserved.
+
+### Databases only while they are quiet
+
+A SQLite database is more than one file while an application has it open: beside `X` there is `X-journal`, or `X-wal` and `X-shm`. Copying `X` alone gives an old or torn database, and replacing `X` under a write-ahead log corrupts it at the next open. A Lightroom Classic catalog is one such database, with more of them in the folders beside it.
+
+The SQLite guard, new in 1.5, makes Unison synchronize a database only while the main file alone is the whole database:
+
+```
+sqlitedb     = Name *.lrcat
+sqlitemarker = Name *.lrcat -> {name}.lock
+sqliteheld   = Name *.lrcat -> {stem} Helper.lrdata
+```
+
+The files beside a named database are never propagated. A database with a running or interrupted transaction, or a log holding commits the main file lacks, is an error at its path: it is neither sent nor replaced, and the next run tries again. A marker file, such as the lock Classic keeps while a catalog is open, holds the database back too, along with the folders named as belonging to it. The guard reads headers and frames. It never opens a database through SQLite, never locks, and never checkpoints a log.
+
+Its limits are in the book. An application that has a database open and idle, with no marker, leaves nothing to see in the files. The Lightroom entries were seen on one catalog on one Mac, and no real catalog has been synchronized under the guard yet.
+
+### Smaller changes
+
+The comparison's archive is now DNG Compare's unified one, with versions kept across shuttle cycles. A run given tens of thousands of paths, as a `-semdiff` catch-up is, had spent about an hour at full CPU before copying anything; the cause was a per-path map rebuilt once per path, and it is now linear. The `make` build, which had stopped at an unrelated module, works again, and OxCaml 5.4.0+ox is the standard switch.
